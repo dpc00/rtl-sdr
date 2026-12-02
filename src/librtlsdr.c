@@ -1533,10 +1533,17 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint32_t index)
 
 	dev->rtl_xtal = DEF_RTL_XTAL_FREQ;
 
-	/* perform a dummy write, if it fails, reset the device */
+	/* perform a dummy write, if it fails, reset the device and retry once:
+	 * a device that is still not answering must not be reported as open */
 	if (rtlsdr_write_reg(dev, USBB, USB_SYSCTL, 0x09, 1) < 0) {
 		fprintf(stderr, "Resetting device...\n");
 		libusb_reset_device(dev->devh);
+
+		if (rtlsdr_write_reg(dev, USBB, USB_SYSCTL, 0x09, 1) < 0) {
+			fprintf(stderr, "Device did not respond after reset\n");
+			r = -ENODEV;
+			goto err;
+		}
 	}
 
 	rtlsdr_init_baseband(dev);
