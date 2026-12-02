@@ -397,7 +397,8 @@ static rtlsdr_dongle_t known_devices[] = {
 #define CTRL_IN		(LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_ENDPOINT_IN)
 #define CTRL_OUT	(LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_ENDPOINT_OUT)
 #define CTRL_TIMEOUT	300
-#define BULK_TIMEOUT	0
+/* bounded wait for cancelled transfers to be reaped before they are freed */
+#define RTLSDR_CANCEL_WAIT_MS 2000
 
 #define EEPROM_ADDR	0xa0
 #define EEPROM_SIZE     256
@@ -1882,12 +1883,35 @@ int rtlsdr_reset_buffer(rtlsdr_dev_t *dev)
 	return 0;
 }
 
+/* Bulk transfer timeout in milliseconds, derived from the configured sample
+ * rate: twenty times the time needed to fill the buffer, with a two second
+ * floor and a five second ceiling. A zero timeout (the previous behaviour)
+ * never expires, so a device that stops delivering leaves the read blocked
+ * forever. The floor matters in practice: a dongle needs a moment after a
+ * retune before the first data arrives, and a tighter bound tears the stream
+ * down on a healthy device.
+ */
+static int rtlsdr_bulk_timeout(rtlsdr_dev_t *dev, uint32_t len)
+{
+	uint64_t rate = dev->rate ? dev->rate : 2048000;
+	uint64_t samples = len / 2;			/* 8 bit I/Q pairs */
+	uint64_t ms = (samples * 20000ULL) / rate;	/* 20x the fill time */
+
+	if (ms < 2000)
+		ms = 2000;
+	if (ms > 5000)
+		ms = 5000;
+
+	return (int) ms;
+}
+
 int rtlsdr_read_sync(rtlsdr_dev_t *dev, void *buf, int len, int *n_read)
 {
 	if (!dev)
 		return -1;
 
-	return libusb_bulk_transfer(dev->devh, 0x81, buf, len, n_read, BULK_TIMEOUT);
+	return libusb_bulk_transfer(dev->devh, 0x81, buf, len, n_read,
+				    rtlsdr_bulk_timeout(dev, len));
 }
 
 static void LIBUSB_CALL _libusb_callback(struct libusb_transfer *xfer)
@@ -1909,6 +1933,12 @@ static void LIBUSB_CALL _libusb_callback(struct libusb_transfer *xfer)
 			dev->dev_lost = 1;
 			rtlsdr_cancel_async(dev);
 		}
+		dev->xfer_errors = 0;
+	} else if (LIBUSB_TRANSFER_TIMED_OUT == xfer->status) {
+		/* data should have arrived several times over */
+		dev->dev_lost = 1;
+		fprintf(stderr, "cb transfer status: %d, timed out, "
+			"canceling...\n", xfer->status);
 	} else if (LIBUSB_TRANSFER_CANCELLED != xfer->status) {
 #ifndef _WIN32
 		if (LIBUSB_TRANSFER_ERROR == xfer->status)
@@ -2095,7 +2125,7 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 					  dev->xfer_buf_len,
 					  _libusb_callback,
 					  (void *)dev,
-					  BULK_TIMEOUT);
+					  rtlsdr_bulk_timeout(dev, dev->xfer_buf_len));
 
 		/* Count the transfer before submission: a completion callback may
 		 * run on another event-handling thread before submit returns. */
