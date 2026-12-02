@@ -1734,8 +1734,10 @@ static void LIBUSB_CALL _libusb_callback(struct libusb_transfer *xfer)
 		/* re-arm only while streaming: once teardown has begun the transfer
 		 * must stay with us, otherwise libusb still owns what we free */
 		if (RTLSDR_RUNNING == dev->async_status) {
-			libusb_submit_transfer(xfer); /* resubmit transfer */
-			dev->xfer_in_flight++;
+			if (libusb_submit_transfer(xfer) < 0)
+				dev->dev_lost = 1; /* re-arming failed: stop the stream */
+			else
+				dev->xfer_in_flight++;
 		}
 		dev->xfer_errors = 0;
 	} else if (LIBUSB_TRANSFER_CANCELLED != xfer->status) {
@@ -1770,15 +1772,27 @@ static int _rtlsdr_alloc_async_buffers(rtlsdr_dev_t *dev)
 	if (!dev->xfer) {
 		dev->xfer = malloc(dev->xfer_buf_num *
 				   sizeof(struct libusb_transfer *));
+		if (!dev->xfer)
+			return -ENOMEM;
 
-		for(i = 0; i < dev->xfer_buf_num; ++i)
+		for(i = 0; i < dev->xfer_buf_num; ++i) {
 			dev->xfer[i] = libusb_alloc_transfer(0);
+			if (!dev->xfer[i]) {
+				while (i > 0)
+					libusb_free_transfer(dev->xfer[--i]);
+				free(dev->xfer);
+				dev->xfer = NULL;
+				return -ENOMEM;
+			}
+		}
 	}
 
 	if (dev->xfer_buf)
 		return -2;
 
 	dev->xfer_buf = malloc(dev->xfer_buf_num * sizeof(unsigned char *));
+	if (!dev->xfer_buf)
+		return -ENOMEM;
 	memset(dev->xfer_buf, 0, dev->xfer_buf_num * sizeof(unsigned char *));
 
 #if defined(ENABLE_ZEROCOPY) && defined (__linux__) && LIBUSB_API_VERSION >= 0x01000105
@@ -1830,8 +1844,13 @@ static int _rtlsdr_alloc_async_buffers(rtlsdr_dev_t *dev)
 		for (i = 0; i < dev->xfer_buf_num; ++i) {
 			dev->xfer_buf[i] = malloc(dev->xfer_buf_len);
 
-			if (!dev->xfer_buf[i])
+			if (!dev->xfer_buf[i]) {
+				while (i > 0)
+					free(dev->xfer_buf[--i]);
+				free(dev->xfer_buf);
+				dev->xfer_buf = NULL;
 				return -ENOMEM;
+			}
 		}
 	}
 
@@ -1910,7 +1929,11 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 	else
 		dev->xfer_buf_len = DEFAULT_BUF_LENGTH;
 
-	_rtlsdr_alloc_async_buffers(dev);
+	r = _rtlsdr_alloc_async_buffers(dev);
+	if (r < 0) {
+		dev->async_status = RTLSDR_INACTIVE;
+		return r;
+	}
 
 	for(i = 0; i < dev->xfer_buf_num; ++i) {
 		libusb_fill_bulk_transfer(dev->xfer[i],
