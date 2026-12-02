@@ -119,6 +119,8 @@ struct rtlsdr_dev {
 	int dev_lost;
 	int driver_active;
 	unsigned int xfer_errors;
+	/* transfers currently owned by libusb, so teardown can wait for them */
+	unsigned int xfer_in_flight;
 	char manufact[256];
 	char product[256];
 };
@@ -1722,11 +1724,19 @@ static void LIBUSB_CALL _libusb_callback(struct libusb_transfer *xfer)
 {
 	rtlsdr_dev_t *dev = (rtlsdr_dev_t *)xfer->user_data;
 
+	if (dev->xfer_in_flight)
+		dev->xfer_in_flight--;
+
 	if (LIBUSB_TRANSFER_COMPLETED == xfer->status) {
 		if (dev->cb)
 			dev->cb(xfer->buffer, xfer->actual_length, dev->cb_ctx);
 
-		libusb_submit_transfer(xfer); /* resubmit transfer */
+		/* re-arm only while streaming: once teardown has begun the transfer
+		 * must stay with us, otherwise libusb still owns what we free */
+		if (RTLSDR_RUNNING == dev->async_status) {
+			libusb_submit_transfer(xfer); /* resubmit transfer */
+			dev->xfer_in_flight++;
+		}
 		dev->xfer_errors = 0;
 	} else if (LIBUSB_TRANSFER_CANCELLED != xfer->status) {
 #ifndef _WIN32
@@ -1885,6 +1895,7 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 
 	dev->async_status = RTLSDR_RUNNING;
 	dev->async_cancel = 0;
+	dev->xfer_in_flight = 0;
 
 	dev->cb = cb;
 	dev->cb_ctx = ctx;
@@ -1922,6 +1933,7 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 			dev->async_status = RTLSDR_CANCELING;
 			break;
 		}
+		dev->xfer_in_flight++;
 	}
 
 	while (RTLSDR_INACTIVE != dev->async_status) {
@@ -1940,6 +1952,9 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 		}
 
 		if (RTLSDR_CANCELING == dev->async_status) {
+			unsigned int waited_ms = 0;
+			struct timeval wtv = { 0, 10000 }; /* 10 ms */
+
 			next_status = RTLSDR_INACTIVE;
 
 			if (!dev->xfer)
@@ -1950,31 +1965,32 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 					continue;
 
 				if (LIBUSB_TRANSFER_CANCELLED !=
-						dev->xfer[i]->status) {
-					r = libusb_cancel_transfer(dev->xfer[i]);
-					/* handle events after canceling
-					 * to allow transfer status to
-					 * propagate */
-#ifdef _WIN32
-					Sleep(1);
-#endif
-					libusb_handle_events_timeout_completed(dev->ctx,
-									       &zerotv, NULL);
-					if (r < 0)
-						continue;
-
-					next_status = RTLSDR_CANCELING;
-				}
+						dev->xfer[i]->status)
+					libusb_cancel_transfer(dev->xfer[i]);
 			}
 
-			if (dev->dev_lost || RTLSDR_INACTIVE == next_status) {
-				/* handle any events that still need to
-				 * be handled before exiting after we
-				 * just cancelled all transfers */
-				libusb_handle_events_timeout_completed(dev->ctx,
-								       &zerotv, NULL);
-				break;
+			/* wait (bounded) until every transfer handed to libusb has
+			 * come back: a transfer libusb still owns must not be freed,
+			 * it walks its own list on the next event, close or exit */
+			while (dev->xfer_in_flight > 0 &&
+					waited_ms < 2000) {
+				if (libusb_handle_events_timeout_completed(dev->ctx,
+									   &wtv, NULL) < 0)
+					break;
+				waited_ms += 10;
 			}
+
+			if (dev->xfer_in_flight > 0) {
+				/* could not reap them: leak rather than free memory
+				 * libusb is still going to touch */
+				fprintf(stderr, "rtlsdr_read_async: %u transfers not "
+						"reaped after cancel, leaving them "
+						"allocated\n", dev->xfer_in_flight);
+				dev->xfer = NULL;
+				dev->xfer_buf = NULL;
+			}
+
+			break;
 		}
 	}
 
