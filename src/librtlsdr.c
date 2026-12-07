@@ -2094,6 +2094,7 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 	unsigned int i;
 	int r = 0;
 	int error = 0;
+	int submit_error = 0;
 	struct timeval tv = { 1, 0 };
 	struct timeval reap_tv = { 0, 10000 };
 
@@ -2144,6 +2145,10 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 					"following command:\n"
 					"echo 0 > /sys/module/usbcore"
 					"/parameters/usbfs_memory_mb\n", i);
+			/* returning success here leaves the caller calling read_async
+			 * again and again while no transfer is ever submitted, with the
+			 * application still reporting a healthy stream */
+			submit_error = r;
 			error = r;
 			dev->async_status = RTLSDR_CANCELING;
 			break;
@@ -2190,6 +2195,8 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 
 	dev->async_status = RTLSDR_INACTIVE;
 
+	if (submit_error)
+		return submit_error;
 	if (error < 0)
 		return error;
 	if (dev->dev_lost)
