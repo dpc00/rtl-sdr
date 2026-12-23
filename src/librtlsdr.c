@@ -1603,7 +1603,7 @@ int rtlsdr_check_dongle_model(void *dev, char *manufact_check, char *product_che
 }
 
 
-int rtlsdr_open(rtlsdr_dev_t **out_dev, uint32_t index)
+static int rtlsdr_open_once(rtlsdr_dev_t **out_dev, uint32_t index)
 {
 	int r;
 	int i;
@@ -1853,6 +1853,33 @@ err:
 		free(dev);
 	}
 
+	return r;
+}
+
+/* Open with a bounded fresh-handle retry. After a port reset Windows
+ * re-enumerates the device; retrying writes on the old libusb handle keeps
+ * failing with EPIPE (-9), while a fresh open after the re-enumeration
+ * succeeds. The old handle is closed in the error path above. */
+int rtlsdr_open(rtlsdr_dev_t **out_dev, uint32_t index)
+{
+	int attempt;
+	int r = -ENODEV;
+
+	if (!out_dev)
+		return -1;
+	*out_dev = NULL;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		r = rtlsdr_open_once(out_dev, index);
+		if (r == 0)
+			return 0;
+		*out_dev = NULL;
+#ifdef _WIN32
+		Sleep(1000);
+#else
+		usleep(1000000);
+#endif
+	}
 	return r;
 }
 
