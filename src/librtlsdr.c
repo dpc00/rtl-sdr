@@ -2846,5 +2846,24 @@ int rtlsdr_rtl2832_write_reg(rtlsdr_dev_t *dev, uint8_t page, uint16_t reg, uint
 	if (!dev)
 		return -1;
 
-	return rtlsdr_demod_write_reg(dev, page, reg, val, 1) < 0 ? -1 : 0;
+	int r = rtlsdr_demod_write_reg(dev, page, reg, val, 1);
+	if (r < 0)
+		return -1;
+
+	/* Keep the cached IF NCO word in step with manual writes to page 1 0x19..0x1B,
+	 * so rtlsdr_get_center_freq_error() reports the actual programmed frequency. */
+	if (page == 1 && reg >= 0x19 && reg <= 0x1b) {
+		uint32_t word = (uint32_t)dev->if_freq_reg & 0x3fffffU;
+		if (reg == 0x19)
+			word = (word & 0x00ffffU) | ((uint32_t)(val & 0x3fU) << 16);
+		else if (reg == 0x1a)
+			word = (word & 0x3f00ffU) | ((uint32_t)val << 8);
+		else
+			word = (word & 0x3fff00U) | (uint32_t)val;
+		if (word & 0x200000U)
+			word |= 0xffc00000U;
+		dev->if_freq_reg = (int32_t)word;
+	}
+
+	return 0;
 }
