@@ -573,27 +573,36 @@ int rtlsdr_write_reg(rtlsdr_dev_t *dev, uint8_t block, uint16_t addr, uint16_t v
 	return r;
 }
 
-uint16_t rtlsdr_demod_read_reg(rtlsdr_dev_t *dev, uint8_t page, uint16_t addr, uint8_t len)
+static int rtlsdr_demod_read_reg_checked(rtlsdr_dev_t *dev, uint8_t page, uint16_t addr,
+					 uint8_t len, uint16_t *reg)
 {
 	int r;
 	unsigned char data[2] = {0, 0};
 
 	uint16_t index = page;
-	uint16_t reg;
 	addr = (addr << 8) | 0x20;
 
 	r = rtlsdr_ctrl_transfer(dev, CTRL_IN, 0, addr, index, data, len, CTRL_TIMEOUT);
 
 	if (r < 0) {
-		fprintf(stderr, "%s failed with %d\n", __FUNCTION__, r);
-		return 0;
+		fprintf(stderr, "rtlsdr_demod_read_reg failed with %d\n", r);
+		return r;
 	}
 	if (r < len) {
-		fprintf(stderr, "%s short read: %d of %u bytes\n", __FUNCTION__, r, len);
-		return 0;
+		fprintf(stderr, "rtlsdr_demod_read_reg short read: %d of %u bytes\n", r, len);
+		return -1;
 	}
 
-	reg = (data[1] << 8) | data[0];
+	*reg = (data[1] << 8) | data[0];
+	return 0;
+}
+
+uint16_t rtlsdr_demod_read_reg(rtlsdr_dev_t *dev, uint8_t page, uint16_t addr, uint8_t len)
+{
+	uint16_t reg = 0;
+
+	if (rtlsdr_demod_read_reg_checked(dev, page, addr, len, &reg) < 0)
+		return 0;
 
 	return reg;
 }
@@ -603,6 +612,7 @@ int rtlsdr_demod_write_reg(rtlsdr_dev_t *dev, uint8_t page, uint16_t addr, uint1
 	int r;
 	unsigned char data[2];
 	uint16_t index = 0x10 | page;
+	uint16_t commit = 0;
 	addr = (addr << 8) | 0x20;
 
 	if (len == 1)
@@ -626,12 +636,27 @@ int rtlsdr_demod_write_reg(rtlsdr_dev_t *dev, uint8_t page, uint16_t addr, uint1
 		r = libusb_control_transfer(dev->devh, CTRL_OUT, 0, addr, index, data, len, CTRL_TIMEOUT);
 	}
 
-	if (r < 0)
-		fprintf(stderr, "%s failed with %d\n", __FUNCTION__, r);
+	if (r != len) {
+		if (r < 0)
+			fprintf(stderr, "%s failed with %d\n", __FUNCTION__, r);
+		else
+			fprintf(stderr, "%s short write: %d of %u bytes\n", __FUNCTION__, r, len);
+		/* Still attempt the commit read best-effort, but report failure. */
+		rtlsdr_demod_read_reg(dev, 0x0a, 0x01, 1);
+		return -1;
+	}
 
-	rtlsdr_demod_read_reg(dev, 0x0a, 0x01, 1);
+	/*
+	 * The commit read is part of the write: if it fails, the register update
+	 * may not have taken effect, so callers (notably the I2C repeater setup)
+	 * must not trust it as applied.
+	 */
+	if (rtlsdr_demod_read_reg_checked(dev, 0x0a, 0x01, 1, &commit) < 0) {
+		fprintf(stderr, "%s commit read failed\n", __FUNCTION__);
+		return -1;
+	}
 
-	return (r == len) ? 0 : -1;
+	return 0;
 }
 
 /*
@@ -663,9 +688,12 @@ static int rtlsdr_gpio_set_output(rtlsdr_dev_t *dev, uint8_t gpio)
 	return (w1 < 0) ? w1 : w2;
 }
 
-void rtlsdr_set_i2c_repeater(rtlsdr_dev_t *dev, int on)
+int rtlsdr_set_i2c_repeater(rtlsdr_dev_t *dev, int on)
 {
-	rtlsdr_demod_write_reg(dev, 1, 0x01, on ? 0x18 : 0x10, 1);
+	int r = rtlsdr_demod_write_reg(dev, 1, 0x01, on ? 0x18 : 0x10, 1);
+	if (r < 0)
+		fprintf(stderr, "rtlsdr_set_i2c_repeater(%d) failed\n", on);
+	return r;
 }
 
 int rtlsdr_set_fir(rtlsdr_dev_t *dev)
@@ -763,9 +791,11 @@ int rtlsdr_deinit_baseband(rtlsdr_dev_t *dev)
 		return -1;
 
 	if (dev->tuner && dev->tuner->exit) {
-		rtlsdr_set_i2c_repeater(dev, 1);
-		r = dev->tuner->exit(dev); /* deinitialize tuner */
-		rtlsdr_set_i2c_repeater(dev, 0);
+		r = rtlsdr_set_i2c_repeater(dev, 1);
+		if (r >= 0) {
+			r = dev->tuner->exit(dev); /* deinitialize tuner */
+			rtlsdr_set_i2c_repeater(dev, 0);
+		}
 	}
 
 	/* poweroff demodulator and ADCs */
@@ -1003,9 +1033,13 @@ int rtlsdr_set_center_freq(rtlsdr_dev_t *dev, uint32_t freq)
 		rtlsdr_set_i2c_repeater(dev, 0);
 		r = rtlsdr_set_if_freq(dev, freq);
 	} else if (dev->tuner && dev->tuner->set_freq) {
-		rtlsdr_set_i2c_repeater(dev, 1);
-		r = dev->tuner->set_freq(dev, freq - dev->offs_freq);
-		/*rtlsdr_set_i2c_repeater(dev, 0);*/
+		r = rtlsdr_set_i2c_repeater(dev, 1);
+		if (r >= 0) {
+			r = dev->tuner->set_freq(dev, freq - dev->offs_freq);
+			/*rtlsdr_set_i2c_repeater(dev, 0);*/
+		} else {
+			r = -1;
+		}
 	}
 
 	if (!r)
@@ -1151,7 +1185,9 @@ int rtlsdr_set_tuner_bandwidth(rtlsdr_dev_t *dev, uint32_t bw)
 		return -1;
 
 	if (dev->tuner->set_bw) {
-		rtlsdr_set_i2c_repeater(dev, 1);
+		r = rtlsdr_set_i2c_repeater(dev, 1);
+		if (r < 0)
+			return r;
 		r = dev->tuner->set_bw(dev, bw > 0 ? bw : dev->rate);
 		rtlsdr_set_i2c_repeater(dev, 0);
 		if (r)
@@ -1169,9 +1205,11 @@ int rtlsdr_set_tuner_gain(rtlsdr_dev_t *dev, int gain)
 		return -1;
 
 	if (dev->tuner->set_gain) {
-		rtlsdr_set_i2c_repeater(dev, 1);
-		r = dev->tuner->set_gain((void *)dev, gain);
-		/*rtlsdr_set_i2c_repeater(dev, 0);*/
+		r = rtlsdr_set_i2c_repeater(dev, 1);
+		if (r >= 0) {
+			r = dev->tuner->set_gain((void *)dev, gain);
+			/*rtlsdr_set_i2c_repeater(dev, 0);*/
+		}
 	}
 
 	if (!r)
@@ -1198,9 +1236,11 @@ int rtlsdr_set_tuner_if_gain(rtlsdr_dev_t *dev, int stage, int gain)
 		return -1;
 
 	if (dev->tuner->set_if_gain) {
-		rtlsdr_set_i2c_repeater(dev, 1);
-		r = dev->tuner->set_if_gain(dev, stage, gain);
-		/*rtlsdr_set_i2c_repeater(dev, 0);*/
+		r = rtlsdr_set_i2c_repeater(dev, 1);
+		if (r >= 0) {
+			r = dev->tuner->set_if_gain(dev, stage, gain);
+			/*rtlsdr_set_i2c_repeater(dev, 0);*/
+		}
 	}
 
 	return r;
@@ -1214,9 +1254,11 @@ int rtlsdr_set_tuner_gain_mode(rtlsdr_dev_t *dev, int mode)
 		return -1;
 
 	if (dev->tuner->set_gain_mode) {
-		rtlsdr_set_i2c_repeater(dev, 1);
-		r = dev->tuner->set_gain_mode((void *)dev, mode);
-		/*rtlsdr_set_i2c_repeater(dev, 0);*/
+		r = rtlsdr_set_i2c_repeater(dev, 1);
+		if (r >= 0) {
+			r = dev->tuner->set_gain_mode((void *)dev, mode);
+			/*rtlsdr_set_i2c_repeater(dev, 0);*/
+		}
 	}
 
 	return r;
@@ -1251,9 +1293,13 @@ int rtlsdr_set_sample_rate(rtlsdr_dev_t *dev, uint32_t samp_rate)
 	dev->rate = (uint32_t)real_rate;
 
 	if (dev->tuner && dev->tuner->set_bw) {
-		rtlsdr_set_i2c_repeater(dev, 1);
-		dev->tuner->set_bw(dev, dev->bw > 0 ? dev->bw : dev->rate);
+		r = rtlsdr_set_i2c_repeater(dev, 1);
+		if (r < 0)
+			return r;
+		r = dev->tuner->set_bw(dev, dev->bw > 0 ? dev->bw : dev->rate);
 		rtlsdr_set_i2c_repeater(dev, 0);
+		if (r < 0)
+			return r;
 	}
 
 	tmp = (rsamp_ratio >> 16);
@@ -1325,9 +1371,13 @@ int _rtlsdr_set_direct_sampling(rtlsdr_dev_t *dev, int on)
 
 	if (on) {
 		if (dev->tuner && dev->tuner->exit) {
-			rtlsdr_set_i2c_repeater(dev, 1);
+			r = rtlsdr_set_i2c_repeater(dev, 1);
+			if (r < 0)
+				return r;
 			r = dev->tuner->exit(dev);
 			rtlsdr_set_i2c_repeater(dev, 0);
+			if (r < 0)
+				return r;
 		}
 
 		/* disable Zero-IF mode */
@@ -1346,7 +1396,9 @@ int _rtlsdr_set_direct_sampling(rtlsdr_dev_t *dev, int on)
 		dev->direct_sampling = on;
 	} else {
 		if (dev->tuner && dev->tuner->init) {
-			rtlsdr_set_i2c_repeater(dev, 1);
+			r = rtlsdr_set_i2c_repeater(dev, 1);
+			if (r < 0)
+				return r;
 			r |= dev->tuner->init(dev);
 			rtlsdr_set_i2c_repeater(dev, 0);
 		}
@@ -1414,7 +1466,9 @@ int rtlsdr_set_offset_tuning(rtlsdr_dev_t *dev, int on)
 	r |= rtlsdr_set_if_freq(dev, dev->offs_freq);
 
 	if (dev->tuner && dev->tuner->set_bw) {
-		rtlsdr_set_i2c_repeater(dev, 1);
+		r = rtlsdr_set_i2c_repeater(dev, 1);
+		if (r < 0)
+			return r;
 		if (on) {
 			bw = 2 * dev->offs_freq;
 		} else if (dev->bw > 0) {
@@ -1728,7 +1782,9 @@ static int rtlsdr_open_once(rtlsdr_dev_t **out_dev, uint32_t index)
 	r = rtlsdr_get_usb_strings(dev, dev->manufact, dev->product, NULL);
 
 	/* Probe tuners */
-	rtlsdr_set_i2c_repeater(dev, 1);
+	r = rtlsdr_set_i2c_repeater(dev, 1);
+	if (r < 0)
+		goto err;
 
 	reg = rtlsdr_i2c_read_reg(dev, E4K_I2C_ADDR, E4K_CHECK_ADDR);
 	if (reg == E4K_CHECK_VAL) {
@@ -2428,7 +2484,15 @@ int rtlsdr_set_dithering(rtlsdr_dev_t *dev, int dither)
 	    dev->tuner_type != RTLSDR_TUNER_R828D)
 		return 1;
 
-	r82xx_set_dither(&dev->r82xx_p, dither);
+	{
+		int rc = rtlsdr_set_i2c_repeater(dev, 1);
+		if (rc < 0)
+			return rc;
+		rc = r82xx_set_dither(&dev->r82xx_p, dither);
+		rtlsdr_set_i2c_repeater(dev, 0);
+		if (rc < 0)
+			return rc;
+	}
 
 	/* Re-program the PLL so the change takes effect now, not only on the
 	 * next retune (the fork only applied it on the next retune). */
@@ -2595,7 +2659,8 @@ int rtlsdr_r82xx_read_reg(rtlsdr_dev_t *dev, uint8_t reg, uint8_t *val)
 	if ((dev->tuner_type != RTLSDR_TUNER_R820T) && (dev->tuner_type != RTLSDR_TUNER_R828D))
 		return -1;
 
-	rtlsdr_set_i2c_repeater(dev, 1);
+	if (rtlsdr_set_i2c_repeater(dev, 1) < 0)
+		return -1;
 	rc = r82xx_read_reg(&dev->r82xx_p, reg, val);
 	rtlsdr_set_i2c_repeater(dev, 0);
 
@@ -2612,7 +2677,8 @@ int rtlsdr_r82xx_write_reg_forced(rtlsdr_dev_t *dev, uint8_t reg, uint8_t val)
 	if ((dev->tuner_type != RTLSDR_TUNER_R820T) && (dev->tuner_type != RTLSDR_TUNER_R828D))
 		return -1;
 
-	rtlsdr_set_i2c_repeater(dev, 1);
+	if (rtlsdr_set_i2c_repeater(dev, 1) < 0)
+		return -1;
 	rc = r82xx_write_reg_forced(&dev->r82xx_p, reg, val);
 	rtlsdr_set_i2c_repeater(dev, 0);
 
@@ -2629,7 +2695,8 @@ int rtlsdr_r82xx_read_block(rtlsdr_dev_t *dev, uint8_t start_reg, uint8_t *buf, 
 	if ((dev->tuner_type != RTLSDR_TUNER_R820T) && (dev->tuner_type != RTLSDR_TUNER_R828D))
 		return -1;
 
-	rtlsdr_set_i2c_repeater(dev, 1);
+	if (rtlsdr_set_i2c_repeater(dev, 1) < 0)
+		return -1;
 	rc = r82xx_read_block(&dev->r82xx_p, start_reg, buf, len);
 	rtlsdr_set_i2c_repeater(dev, 0);
 
@@ -2646,7 +2713,8 @@ int rtlsdr_r82xx_write_reg(rtlsdr_dev_t *dev, uint8_t reg, uint8_t val, uint8_t 
 	if ((dev->tuner_type != RTLSDR_TUNER_R820T) && (dev->tuner_type != RTLSDR_TUNER_R828D))
 		return -1;
 
-	rtlsdr_set_i2c_repeater(dev, 1);
+	if (rtlsdr_set_i2c_repeater(dev, 1) < 0)
+		return -1;
 	rc = r82xx_write_reg_masked(&dev->r82xx_p, reg, val, mask);
 	rtlsdr_set_i2c_repeater(dev, 0);
 
@@ -2685,7 +2753,8 @@ int rtlsdr_r82xx_read_gain(rtlsdr_dev_t *dev, rtlsdr_r82xx_gain_t *gain)
 	if ((dev->tuner_type != RTLSDR_TUNER_R820T) && (dev->tuner_type != RTLSDR_TUNER_R828D))
 		return -1;
 
-	rtlsdr_set_i2c_repeater(dev, 1);
+	if (rtlsdr_set_i2c_repeater(dev, 1) < 0)
+		return -1;
 	rc = r82xx_read_agc_gain(&dev->r82xx_p, &g);
 	rtlsdr_set_i2c_repeater(dev, 0);
 
