@@ -2203,12 +2203,24 @@ static void LIBUSB_CALL _libusb_callback(struct libusb_transfer *xfer)
 				"canceling...\n", xfer->status);
 		} else if (++dev->xfer_errors >= dev->xfer_buf_num) {
 			dev->dev_lost = 1;
+			rtlsdr_cancel_async(dev);
 			fprintf(stderr, "cb transfer status: %d, "
 				"giving up after %u failures\n",
 				xfer->status, dev->xfer_errors);
-		} else if (libusb_submit_transfer(xfer) < 0) {
+		} else if (RTLSDR_RUNNING == dev->async_status) {
+			r = libusb_submit_transfer(xfer);
+			if (r >= 0) {
+				/* Still an active submitted transfer: do not
+				 * decrement xfer_active, or teardown would free
+				 * this transfer while libusb still owns it. */
+				return;
+			}
+			fprintf(stderr, "Failed to resubmit transfer: %d\n", r);
 			dev->dev_lost = 1;
+			rtlsdr_cancel_async(dev);
 		}
+		/* Not running: leave it completed so the teardown reap loop can
+		 * count it down; do not resubmit during cancellation. */
 	}
 
 	/* This transfer is no longer submitted: safe for libusb_free_transfer(). */
