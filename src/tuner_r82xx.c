@@ -1226,9 +1226,10 @@ int r82xx_set_freq(struct r82xx_priv *priv, uint32_t freq)
 	if (rc < 0)
 		goto err;
 
-	rc = r82xx_set_vga_gain(priv);
-	if (rc < 0)
-		goto err;
+	/* Do not rewrite R0C here. The gain mode (or an application driving the VGA
+	 * register directly, including R0C[4] VAGC pin mode) owns that field. Forcing
+	 * the fixed VGA code on every retune clears R0C[4] and causes a gain jump and
+	 * transient on each frequency change. */
 
 	rc = r82xx_set_pll(priv, lo_freq);
 	if (rc < 0 || !priv->has_lock) {
